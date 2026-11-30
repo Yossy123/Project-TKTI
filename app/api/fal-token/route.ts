@@ -4,12 +4,13 @@ import { z } from "zod";
 import { getDb, hasDatabaseUrl } from "@/db";
 import { profiles, tryonSessions } from "@/db/schema";
 import {
+  FalBillingLockedError,
   MAX_SESSION_SEC,
   STALE_SESSION_GRACE_SEC,
   calculateQuotaAllowance,
   getWibStartOfDay,
-  mintDecartClientToken,
-} from "@/lib/decart";
+  mintFalRealtimeToken,
+} from "@/lib/fal";
 import {
   createServerSupabaseClient,
   hasSupabaseServerEnv,
@@ -203,20 +204,18 @@ export async function POST(request: NextRequest) {
       newlyInsertedSessionId = reservation.sessionId;
     }
 
-    // Mint ephemeral Decart client token (60s TTL, capped session duration)
-    const token = await mintDecartClientToken(
-      reservation.allowance.maxAllowedSessionSec
-    );
+    // Mint ephemeral fal.ai realtime JWT scoped to lucy2-vton
+    const { token, expiresIn } = await mintFalRealtimeToken();
 
     return NextResponse.json({
-      apiKey: token.apiKey,
-      expiresAt: token.expiresAt,
+      token,
+      expiresIn,
       sessionId: reservation.sessionId,
       maxSessionSec: reservation.allowance.maxAllowedSessionSec,
       remainingDailySec: reservation.allowance.remainingDailySec,
     });
   } catch (err) {
-    // Roll back newly reserved session row if Decart minting failed
+    // Roll back newly reserved session row if fal.ai token minting failed
     if (newlyInsertedSessionId) {
       await db
         .delete(tryonSessions)
@@ -224,7 +223,11 @@ export async function POST(request: NextRequest) {
         .catch(() => {});
     }
 
-    console.error("[api/decart-token] Error:", err);
+    if (err instanceof FalBillingLockedError) {
+      return NextResponse.json({ error: err.message }, { status: 402 });
+    }
+
+    console.error("[api/fal-token] Error:", err);
     return NextResponse.json(
       { error: "Gagal menyiapkan sesi Live Try-On. Coba lagi sebentar." },
       { status: 500 }

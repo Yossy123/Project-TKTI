@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, type RefObject } from "react";
 import Link from "next/link";
 import { useDroppable } from "@dnd-kit/core";
 import {
@@ -12,8 +12,8 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  ScanFace,
   SwitchCamera,
-  WifiOff,
 } from "lucide-react";
 import type { Product } from "@/db/schema";
 import { Button } from "@/components/ui/button";
@@ -23,7 +23,7 @@ import type {
   FacingMode,
   TryOnErrorKind,
   TryOnPhase,
-} from "./useDecartTryOn";
+} from "./useMediaPipeTryOn";
 
 interface TryOnStageProps {
   phase: TryOnPhase;
@@ -31,11 +31,12 @@ interface TryOnStageProps {
   errorMessage: string | null;
   facingMode: FacingMode;
   localStream: MediaStream | null;
-  remoteStream: MediaStream | null;
+  videoRef: RefObject<HTMLVideoElement | null>;
+  overlayCanvasRef: RefObject<HTMLCanvasElement | null>;
+  poseDetected: boolean;
   activeProduct: Product | null;
   remainingSessionSec: number;
   idleRemainingSec: number;
-  isWeakConnection: boolean;
   isDraggingGarment: boolean;
   isSheetCollapsed: boolean;
   onStart: () => void;
@@ -48,12 +49,13 @@ interface TryOnStageProps {
 function getStatusPillText(phase: TryOnPhase): string | null {
   switch (phase) {
     case "preparing_camera":
-    case "connecting":
       return "Menyiapkan kamera…";
+    case "connecting":
+      return "Memuat deteksi postur AR…";
     case "changing_garment":
       return "Lagi ganti baju…";
     case "ready":
-      return "Siap";
+      return "Live AR Aktif";
     default:
       return null;
   }
@@ -65,11 +67,12 @@ export function TryOnStage({
   errorMessage,
   facingMode,
   localStream,
-  remoteStream,
+  videoRef,
+  overlayCanvasRef,
+  poseDetected,
   activeProduct,
   remainingSessionSec,
   idleRemainingSec,
-  isWeakConnection,
   isDraggingGarment,
   isSheetCollapsed,
   onStart,
@@ -78,32 +81,19 @@ export function TryOnStage({
   onOpenGuide,
   onExit,
 }: TryOnStageProps) {
-  const localVideoRef = useRef<HTMLVideoElement | null>(null);
-  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
-
   const { setNodeRef: setDropZoneRef, isOver } = useDroppable({
     id: "tryon-video-stage",
   });
 
   useEffect(() => {
-    const el = localVideoRef.current;
+    const el = videoRef.current;
     if (!el) return;
     el.srcObject = localStream;
     if (localStream) {
       el.play().catch(() => {});
     }
-  }, [localStream]);
+  }, [localStream, videoRef]);
 
-  useEffect(() => {
-    const el = remoteVideoRef.current;
-    if (!el) return;
-    el.srcObject = remoteStream;
-    if (remoteStream) {
-      el.play().catch(() => {});
-    }
-  }, [remoteStream]);
-
-  const hasRemote = Boolean(remoteStream);
   const isLive = phase === "ready" || phase === "changing_garment";
   const isBusy =
     phase === "preparing_camera" ||
@@ -116,29 +106,22 @@ export function TryOnStage({
       ref={setDropZoneRef}
       className="relative h-dvh w-full overflow-hidden bg-slate-950 select-none"
     >
-      {/* Local preview video: CSS-mirrored on front camera until AI remote stream arrives */}
+      {/* Live hardware camera feed: CSS-mirrored on front camera like a real mirror */}
       <video
-        ref={localVideoRef}
+        ref={videoRef}
         autoPlay
         playsInline
         muted
         className={cn(
           "absolute inset-0 h-full w-full object-cover",
-          facingMode === "user" && "scale-x-[-1]",
-          hasRemote && "opacity-0"
+          facingMode === "user" && "scale-x-[-1]"
         )}
       />
 
-      {/* Remote AI video: NO CSS mirror because @decartai/sdk mirror:"auto" already flips front camera input */}
-      <video
-        ref={remoteVideoRef}
-        autoPlay
-        playsInline
-        muted
-        className={cn(
-          "absolute inset-0 h-full w-full object-cover transition-opacity duration-200",
-          hasRemote ? "opacity-100" : "opacity-0 pointer-events-none"
-        )}
+      {/* Transparent AR garment overlay (unflipped so shirt text/logos stay upright) */}
+      <canvas
+        ref={overlayCanvasRef}
+        className="pointer-events-none absolute inset-0 z-10 h-full w-full"
       />
 
       {/* Drop target visual feedback */}
@@ -187,7 +170,7 @@ export function TryOnStage({
             <div className="inline-flex items-center gap-1 rounded-full bg-black/45 px-2.5 py-0.5 text-[11px] font-medium text-white/90 backdrop-blur-md">
               <Clock className="h-3 w-3" />
               <span>{formatCountdown(remainingSessionSec)}</span>
-              {idleRemainingSec <= 10 && phase === "ready" && (
+              {idleRemainingSec <= 15 && phase === "ready" && (
                 <span className="ml-1 text-amber-300">
                   · Idle {idleRemainingSec}d
                 </span>
@@ -218,29 +201,33 @@ export function TryOnStage({
         </div>
       </header>
 
-      {/* Weak connection banner */}
-      {isLive && isWeakConnection && (
-        <div className="absolute inset-x-4 top-24 z-20 flex justify-center safe-top">
-          <div className="inline-flex items-center gap-2 rounded-2xl bg-amber-500/95 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-lg">
-            <WifiOff className="h-4 w-4 shrink-0" />
-            <span>Koneksi lemah — disarankan pakai Wi-Fi</span>
+      {/* Pose framing hint when body/head isn't detected yet */}
+      {isLive && !poseDetected && (
+        <div className="pointer-events-none absolute inset-x-4 top-24 z-20 flex justify-center safe-top">
+          <div className="inline-flex items-center gap-2 rounded-2xl bg-slate-900/80 px-3.5 py-2 text-xs font-medium text-white backdrop-blur-md shadow-lg border border-white/10">
+            <ScanFace className="h-4 w-4 shrink-0 text-blue-400" />
+            <span>
+              {activeProduct?.category === "topi"
+                ? "Arahkan wajah & kepala ke kamera"
+                : "Mundur sedikit agar kedua bahu terlihat"}
+            </span>
           </div>
         </div>
       )}
 
       {/* Pre-start Idle Overlay (explicit user gesture for iOS Safari camera & autoplay) */}
       {phase === "idle" && (
-        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center px-6 pb-[32vh] text-center">
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center px-6 pb-[32vh] text-center">
           <div className="max-w-xs space-y-4 rounded-3xl border border-white/15 bg-slate-900/85 p-6 text-white backdrop-blur-md shadow-2xl">
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-md">
               <Camera className="h-7 w-7" />
             </div>
             <div className="space-y-1.5">
-              <h1 className="text-lg font-bold">Live Virtual Try-On</h1>
+              <h1 className="text-lg font-bold">Live AR Virtual Try-On</h1>
               <p className="text-xs leading-relaxed text-slate-300">
                 {activeProduct
-                  ? `Siap coba ${activeProduct.name} langsung di badanmu. Video kamera tidak pernah direkam atau disimpan.`
-                  : "Nyalakan kamera lalu tap atau seret baju dari bawah untuk langsung memakainya."}
+                  ? `Siap coba ${activeProduct.name} langsung di badanmu dengan Live AR. Video kamera diproses lokal di perangkat dan tidak pernah direkam.`
+                  : "Nyalakan kamera lalu tap atau seret baju dari bawah untuk langsung mencobanya secara live."}
               </p>
             </div>
             <Button
@@ -256,12 +243,16 @@ export function TryOnStage({
         </div>
       )}
 
-      {/* Loading overlay while connecting */}
+      {/* Loading overlay while opening camera or loading pose model */}
       {(phase === "preparing_camera" || phase === "connecting") && (
-        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/45 pb-[30vh]">
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/45 pb-[30vh]">
           <div className="flex flex-col items-center gap-3 rounded-2xl bg-black/60 px-6 py-4 text-white backdrop-blur-md">
             <Loader2 className="h-7 w-7 animate-spin text-blue-400" />
-            <p className="text-sm font-medium">Menyiapkan kamera…</p>
+            <p className="text-sm font-medium">
+              {phase === "connecting"
+                ? "Memuat deteksi postur AR…"
+                : "Menyiapkan kamera…"}
+            </p>
           </div>
         </div>
       )}
@@ -278,9 +269,7 @@ export function TryOnStage({
                 <h2 className="text-base font-bold">
                   {errorKind === "permission_denied"
                     ? "Izin Kamera Dibutuhkan"
-                    : errorKind === "quota_exceeded"
-                      ? "Kuota Harian Habis"
-                      : "Gagal Memulai Try-On"}
+                    : "Gagal Memulai Try-On"}
                 </h2>
                 <p className="text-xs leading-relaxed text-slate-300">
                   {errorMessage}
@@ -309,16 +298,14 @@ export function TryOnStage({
             )}
 
             <div className="flex gap-2">
-              {errorKind !== "quota_exceeded" && (
-                <Button
-                  type="button"
-                  className="flex-1"
-                  onClick={onStart}
-                >
-                  <RefreshCw className="h-4 w-4" />
-                  Coba Lagi
-                </Button>
-              )}
+              <Button
+                type="button"
+                className="flex-1"
+                onClick={onStart}
+              >
+                <RefreshCw className="h-4 w-4" />
+                Coba Lagi
+              </Button>
               <Button
                 asChild
                 variant="secondary"

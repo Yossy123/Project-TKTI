@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { NextResponse, type NextRequest } from "next/server";
 import { getDb, hasDatabaseUrl } from "@/db";
 import { tryonSessions } from "@/db/schema";
-import { MAX_SESSION_SEC } from "@/lib/decart";
+import { MAX_SESSION_SEC } from "@/lib/fal";
 import {
   createServerSupabaseClient,
   hasSupabaseServerEnv,

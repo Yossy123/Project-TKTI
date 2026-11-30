@@ -3,6 +3,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { getDb, hasDatabaseUrl } from "@/db";
 import { orders } from "@/db/schema";
 import {
+  isMidtransEnabled,
   mapMidtransStatus,
   shouldApplyOrderStatusTransition,
   verifyMidtransSignature,
@@ -18,6 +19,13 @@ interface MidtransWebhookBody {
 }
 
 export async function POST(request: NextRequest) {
+  if (!isMidtransEnabled()) {
+    return NextResponse.json(
+      { error: "Midtrans sedang dinonaktifkan." },
+      { status: 503 }
+    );
+  }
+
   const serverKey = process.env.MIDTRANS_SERVER_KEY;
   if (!serverKey || !hasDatabaseUrl()) {
     return NextResponse.json(

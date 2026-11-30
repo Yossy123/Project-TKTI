@@ -1,12 +1,12 @@
 # Cobain — Mobile Fashion E-Commerce dengan Live Virtual Try-On
 
-MVP e-commerce fashion **mobile-first** dengan fitur **live virtual try-on** berbasis WebRTC di browser HP menggunakan `@decartai/sdk` (`lucy-vton-latest`), Next.js 15 App Router, Supabase (Postgres, Auth, Storage, RLS), Drizzle ORM, Zustand, `@dnd-kit/core`, `vaul`, dan Midtrans Snap Sandbox.
+MVP e-commerce fashion **mobile-first** dengan fitur **live virtual try-on** real-time di browser HP menggunakan **Google MediaPipe Pose AR** (`@mediapipe/tasks-vision`, gratis & 100% lokal di perangkat tanpa API key — dilengkapi modul opsional `@fal-ai/client`), Next.js 15 App Router, Supabase (Postgres, Auth, Storage, RLS), Drizzle ORM, Zustand, `@dnd-kit/core`, `vaul`, dan Midtrans Snap Sandbox (opsional).
 
 ## Prasyarat
 - Node.js 20+
 - Akun [Supabase](https://supabase.com/) (Postgres pooler port `6543`, Auth Magic Link + Google OAuth, Storage)
-- API Key [Decart Platform](https://platform.decart.ai/)
-- Akun [Midtrans Sandbox](https://dashboard.sandbox.midtrans.com/)
+- *(Opsional)* API Key [fal.ai](https://fal.ai/dashboard/keys) jika suatu saat ingin mengaktifkan backend cloud VTON
+- *(Opsional, default OFF)* Akun [Midtrans Sandbox](https://dashboard.sandbox.midtrans.com/)
 
 ## Setup Lokal
 
@@ -18,8 +18,9 @@ MVP e-commerce fashion **mobile-first** dengan fitur **live virtual try-on** ber
    - `DATABASE_URL` — Postgres Supabase Transaction Pooler (`port 6543`)
    - `NEXT_PUBLIC_SUPABASE_URL` & `NEXT_PUBLIC_SUPABASE_ANON_KEY`
    - `SUPABASE_SERVICE_ROLE_KEY` *(server only)*
-   - `DECART_API_KEY` *(server only)*
-   - `MIDTRANS_SERVER_KEY` *(server only)* & `NEXT_PUBLIC_MIDTRANS_CLIENT_KEY`
+   - `FAL_KEY` *(server only)*
+   - `MIDTRANS_ENABLED=false` *(default OFF — checkout langsung mencatat pesanan tanpa gateway pembayaran; ubah ke `true` jika ingin mengaktifkan Midtrans Snap)*
+   - `MIDTRANS_SERVER_KEY` *(server only, opsional saat OFF)* & `NEXT_PUBLIC_MIDTRANS_CLIENT_KEY` *(opsional saat OFF)*
    - `MIDTRANS_IS_PRODUCTION=false`
 
 2. **Install dependensi**

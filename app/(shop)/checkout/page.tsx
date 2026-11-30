@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { CheckoutClient } from "@/components/checkout/CheckoutClient";
 import { getDb, hasDatabaseUrl } from "@/db";
 import { profiles } from "@/db/schema";
-import { getMidtransSnapScriptUrl } from "@/lib/midtrans";
+import { getMidtransSnapScriptUrl, isMidtransEnabled } from "@/lib/midtrans";
 import {
   createServerSupabaseClient,
   hasSupabaseServerEnv,
@@ -47,6 +47,7 @@ export default async function CheckoutPage() {
 
   return (
     <CheckoutClient
+      midtransEnabled={isMidtransEnabled()}
       snapScriptUrl={getMidtransSnapScriptUrl()}
       midtransClientKey={process.env.NEXT_PUBLIC_MIDTRANS_CLIENT_KEY ?? ""}
       initialRecipientName={initialRecipientName}

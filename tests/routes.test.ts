@@ -6,7 +6,7 @@ const mockGetUser = vi.fn();
 const mockExchangeCodeForSession = vi.fn();
 const mockGetDb = vi.fn();
 const mockCreateSnapTransaction = vi.fn();
-const mockMintDecartClientToken = vi.fn();
+const mockMintFalRealtimeToken = vi.fn();
 
 vi.mock("@/lib/supabase/server", () => ({
   hasSupabaseServerEnv: () => true,
@@ -33,29 +33,115 @@ vi.mock("@/lib/midtrans", async () => {
   };
 });
 
-vi.mock("@/lib/decart", async () => {
+vi.mock("@/lib/fal", async () => {
   const actual =
-    await vi.importActual<typeof import("@/lib/decart")>("@/lib/decart");
+    await vi.importActual<typeof import("@/lib/fal")>("@/lib/fal");
   return {
     ...actual,
-    mintDecartClientToken: (...args: unknown[]) =>
-      mockMintDecartClientToken(...args),
+    mintFalRealtimeToken: (...args: unknown[]) =>
+      mockMintFalRealtimeToken(...args),
   };
 });
 
 import { POST as checkoutPost } from "@/app/api/checkout/route";
-import { POST as decartTokenPost } from "@/app/api/decart-token/route";
+import { POST as falTokenPost } from "@/app/api/fal-token/route";
 import { POST as webhookPost } from "@/app/api/midtrans/webhook/route";
 import { POST as tryOnEndPost } from "@/app/api/tryon-session/end/route";
 import { GET as authCallbackGet } from "@/app/auth/callback/route";
+import { FalBillingLockedError } from "@/lib/fal";
 
 describe("API Route Handlers", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.MIDTRANS_SERVER_KEY = "SB-Mid-server-TESTKEY123";
+    delete process.env.MIDTRANS_ENABLED;
+    delete process.env.MIDTRANS_SERVER_KEY;
+  });
+
+  it("POST /api/checkout and /api/midtrans/webhook work cleanly when Midtrans is OFF by default", async () => {
+    mockGetUser.mockResolvedValue({
+      data: { user: { id: "user-1", email: "buyer@cobain.id" } },
+    });
+
+    const productId = "10000000-0000-4000-8000-000000000001";
+    const insertedOrders: unknown[] = [];
+
+    mockGetDb.mockReturnValue({
+      select: () => ({
+        from: () => ({
+          where: async () => [
+            {
+              id: productId,
+              name: "Kaos Polo Biru",
+              price: 169000,
+              sizes: ["M", "L"],
+              colors: ["Biru Navy"],
+              isActive: true,
+            },
+          ],
+        }),
+      }),
+      insert: () => ({
+        values: () => ({
+          onConflictDoUpdate: async () => undefined,
+        }),
+      }),
+      transaction: async (cb: (tx: unknown) => Promise<void>) => {
+        await cb({
+          insert: () => ({
+            values: async (val: unknown) => {
+              insertedOrders.push(val);
+            },
+          }),
+        });
+      },
+    });
+
+    const res = await checkoutPost(
+      new NextRequest("http://localhost:3000/api/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          recipientName: "Budi Santoso",
+          phone: "081234567890",
+          address: "Jl. Sudirman No. 10, Jakarta",
+          city: "Jakarta Selatan",
+          postalCode: "12190",
+          items: [{ productId, size: "M", color: "Biru Navy", qty: 1 }],
+        }),
+      })
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      orderId: string;
+      snapToken: string | null;
+      paymentDisabled: boolean;
+    };
+    expect(body.paymentDisabled).toBe(true);
+    expect(body.snapToken).toBeNull();
+    expect(mockCreateSnapTransaction).not.toHaveBeenCalled();
+    expect(insertedOrders[0]).toMatchObject({
+      status: "paid",
+      subtotal: 169000,
+      shippingCost: 15000,
+      total: 184000,
+      snapToken: null,
+    });
+
+    // Webhook returns 503 when Midtrans is OFF
+    const webhookRes = await webhookPost(
+      new NextRequest("http://localhost:3000/api/midtrans/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ order_id: "CBN-1" }),
+      })
+    );
+    expect(webhookRes.status).toBe(503);
   });
 
   it("POST /api/checkout recalculates DB price, ignores spoofed Origin, rejects >20 merged variant qty, and masks DB errors", async () => {
+    process.env.MIDTRANS_ENABLED = "true";
+    process.env.MIDTRANS_SERVER_KEY = "SB-Mid-server-TESTKEY123";
     mockGetUser.mockResolvedValue({
       data: { user: { id: "user-1", email: "buyer@cobain.id" } },
     });
@@ -191,6 +277,8 @@ describe("API Route Handlers", () => {
   });
 
   it("POST /api/midtrans/webhook rejects bad signatures, rejects gross_amount mismatch, and marks settlement paid", async () => {
+    process.env.MIDTRANS_ENABLED = "true";
+    process.env.MIDTRANS_SERVER_KEY = "SB-Mid-server-TESTKEY123";
     const serverKey = process.env.MIDTRANS_SERVER_KEY!;
     const sign = (orderId: string, statusCode: string, grossAmount: string) =>
       crypto
@@ -272,10 +360,10 @@ describe("API Route Handlers", () => {
     expect(updatedPayloads[0]).toMatchObject({ status: "paid" });
   });
 
-  it("POST /api/decart-token returns 401 unauthenticated and 429 when daily quota is exhausted", async () => {
+  it("POST /api/fal-token returns 401 unauthenticated, 429 on quota exhausted, and 402 + rollback when fal balance is locked", async () => {
     mockGetUser.mockResolvedValue({ data: { user: null } });
-    const unauthRes = await decartTokenPost(
-      new NextRequest("http://localhost:3000/api/decart-token", {
+    const unauthRes = await falTokenPost(
+      new NextRequest("http://localhost:3000/api/fal-token", {
         method: "POST",
       })
     );
@@ -313,13 +401,49 @@ describe("API Route Handlers", () => {
         }),
     });
 
-    const quotaRes = await decartTokenPost(
-      new NextRequest("http://localhost:3000/api/decart-token", {
+    const quotaRes = await falTokenPost(
+      new NextRequest("http://localhost:3000/api/fal-token", {
         method: "POST",
       })
     );
     expect(quotaRes.status).toBe(429);
-    expect(mockMintDecartClientToken).not.toHaveBeenCalled();
+    expect(mockMintFalRealtimeToken).not.toHaveBeenCalled();
+
+    // 402 Billing locked -> rolls back reserved tryon_sessions row
+    const deletedIds: unknown[] = [];
+    mockMintFalRealtimeToken.mockRejectedValueOnce(
+      new FalBillingLockedError("Saldo akun fal.ai habis.")
+    );
+    mockGetDb.mockReturnValue({
+      delete: () => ({
+        where: async (cond: unknown) => {
+          deletedIds.push(cond);
+        },
+      }),
+      transaction: async (cb: (tx: unknown) => Promise<unknown>) =>
+        cb({
+          execute: async () => undefined,
+          insert: () => ({
+            values: () => ({
+              onConflictDoNothing: async () => undefined,
+              returning: async () => [{ id: "session-new-1" }],
+            }),
+          }),
+          select: () => ({
+            from: () => ({
+              where: async () => [],
+            }),
+          }),
+        }),
+    });
+
+    const lockedRes = await falTokenPost(
+      new NextRequest("http://localhost:3000/api/fal-token", {
+        method: "POST",
+      })
+    );
+    expect(lockedRes.status).toBe(402);
+    expect(deletedIds).toHaveLength(1);
   });
 
   it("POST /api/tryon-session/end enforces auth, caps duration at 180s, and stays idempotent on repeat beacons", async () => {
@@ -438,5 +562,27 @@ describe("API Route Handlers", () => {
 
     expect(res.status).toBe(307);
     expect(res.headers.get("location")).toBe("https://cobain.vercel.app/");
+  });
+
+  it("GET /auth/callback preserves LAN Host header in development instead of redirecting to localhost", async () => {
+    mockExchangeCodeForSession.mockResolvedValue({ error: null });
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const res = await authCallbackGet(
+        new NextRequest(
+          "https://localhost:3000/auth/callback?code=abc123&next=/try-on",
+          {
+            headers: { host: "192.168.1.8:3000" },
+          }
+        )
+      );
+
+      expect(res.status).toBe(307);
+      expect(res.headers.get("location")).toBe(
+        "https://192.168.1.8:3000/try-on"
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

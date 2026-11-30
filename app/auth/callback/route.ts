@@ -10,14 +10,29 @@ function sanitizeNextPath(nextParam: string | null): string {
 }
 
 function resolveCallbackOrigin(request: NextRequest): string {
+  const forwardedHost = request.headers
+    .get("x-forwarded-host")
+    ?.split(",")[0]
+    ?.trim();
+  const hostHeader = request.headers.get("host")?.trim();
+
   if (process.env.NODE_ENV === "development") {
+    const devHost = forwardedHost || hostHeader;
+    if (devHost && SAFE_HOST_REGEX.test(devHost)) {
+      const forwardedProto = request.headers
+        .get("x-forwarded-proto")
+        ?.split(",")[0]
+        ?.trim();
+      const urlProto = request.nextUrl.protocol.replace(":", "");
+      const safeProto =
+        forwardedProto === "https" || urlProto === "https" ? "https" : "http";
+      return `${safeProto}://${devHost}`;
+    }
     return request.nextUrl.origin;
   }
 
-  const rawForwarded = request.headers.get("x-forwarded-host");
-  const firstHost = rawForwarded?.split(",")[0]?.trim();
-  if (firstHost && SAFE_HOST_REGEX.test(firstHost)) {
-    return `https://${firstHost}`;
+  if (forwardedHost && SAFE_HOST_REGEX.test(forwardedHost)) {
+    return `https://${forwardedHost}`;
   }
 
   return request.nextUrl.origin;

@@ -17,6 +17,7 @@ import {
 import { checkoutFormSchema } from "@/lib/validations";
 
 interface CheckoutClientProps {
+  midtransEnabled: boolean;
   snapScriptUrl: string;
   midtransClientKey: string;
   initialRecipientName: string;
@@ -24,6 +25,7 @@ interface CheckoutClientProps {
 }
 
 export function CheckoutClient({
+  midtransEnabled,
   snapScriptUrl,
   midtransClientKey,
   initialRecipientName,
@@ -115,12 +117,13 @@ export function CheckoutClient({
 
       const data = (await res.json().catch(() => ({}))) as {
         orderId?: string;
-        snapToken?: string;
-        redirectUrl?: string;
+        snapToken?: string | null;
+        redirectUrl?: string | null;
+        paymentDisabled?: boolean;
         error?: string;
       };
 
-      if (!res.ok || !data.orderId || !data.snapToken) {
+      if (!res.ok || !data.orderId || (midtransEnabled && !data.snapToken)) {
         throw new Error(data.error ?? "Gagal memproses checkout.");
       }
 
@@ -129,6 +132,12 @@ export function CheckoutClient({
         clearCart();
         router.push(targetOrderUrl);
       };
+
+      if (!midtransEnabled || data.paymentDisabled || !data.snapToken) {
+        toast.success("Pesanan berhasil dibuat!");
+        finishToOrder();
+        return;
+      }
 
       if (window.snap) {
         try {
@@ -173,7 +182,7 @@ export function CheckoutClient({
 
   return (
     <div className="space-y-5">
-      {midtransClientKey && (
+      {midtransEnabled && midtransClientKey && (
         <Script
           src={snapScriptUrl}
           data-client-key={midtransClientKey}
@@ -194,7 +203,9 @@ export function CheckoutClient({
           Checkout
         </h1>
         <p className="mt-0.5 text-sm text-slate-500">
-          Isi alamat pengiriman dan lanjutkan pembayaran via Midtrans Sandbox.
+          {midtransEnabled
+            ? "Isi alamat pengiriman dan lanjutkan pembayaran via Midtrans Sandbox."
+            : "Isi alamat pengiriman untuk membuat pesanan (pembayaran Midtrans sementara dinonaktifkan)."}
         </p>
       </div>
 
@@ -375,19 +386,23 @@ export function CheckoutClient({
               {submitting ? (
                 <>
                   <Loader2 className="h-5 w-5 animate-spin" />
-                  Menyiapkan pembayaran...
+                  {midtransEnabled
+                    ? "Menyiapkan pembayaran..."
+                    : "Membuat pesanan..."}
                 </>
               ) : (
                 <>
                   <CreditCard className="h-5 w-5" />
-                  Bayar Sekarang
+                  {midtransEnabled ? "Bayar Sekarang" : "Buat Pesanan"}
                 </>
               )}
             </Button>
 
             <p className="flex items-center justify-center gap-1.5 text-[11px] text-slate-500">
               <ShieldCheck className="h-4 w-4 text-emerald-600" />
-              Harga diverifikasi otomatis di server & dibayar via Midtrans
+              {midtransEnabled
+                ? "Harga diverifikasi otomatis di server & dibayar via Midtrans"
+                : "Harga diverifikasi otomatis di server · Pembayaran online nonaktif"}
             </p>
           </CardContent>
         </Card>

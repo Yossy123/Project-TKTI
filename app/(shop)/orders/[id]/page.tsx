@@ -7,7 +7,11 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { getDb, hasDatabaseUrl } from "@/db";
 import { orderItems, orders } from "@/db/schema";
 import { formatDateTimeId, formatRupiah } from "@/lib/format";
-import { getMidtransSnapScriptUrl, ORDER_STATUS_META } from "@/lib/midtrans";
+import {
+  getMidtransSnapScriptUrl,
+  isMidtransEnabled,
+  ORDER_STATUS_META,
+} from "@/lib/midtrans";
 import {
   createServerSupabaseClient,
   hasSupabaseServerEnv,
@@ -156,7 +160,7 @@ export default async function OrderDetailPage({
         </CardContent>
       </Card>
 
-      {order.status === "pending" && order.snapToken && (
+      {isMidtransEnabled() && order.status === "pending" && order.snapToken && (
         <SnapPayButton
           snapToken={order.snapToken}
           snapScriptUrl={getMidtransSnapScriptUrl()}

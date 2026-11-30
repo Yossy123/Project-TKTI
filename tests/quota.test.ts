@@ -1,12 +1,25 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DAILY_QUOTA_SEC,
+  FalBillingLockedError,
   MAX_SESSION_SEC,
   calculateQuotaAllowance,
   getWibStartOfDay,
-} from "@/lib/decart";
+  mintFalRealtimeToken,
+} from "@/lib/fal";
 
-describe("Decart daily try-on quota & session caps", () => {
+describe("fal.ai daily try-on quota, session caps, & token minting", () => {
+  const originalFalKey = process.env.FAL_KEY;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (originalFalKey === undefined) {
+      delete process.env.FAL_KEY;
+    } else {
+      process.env.FAL_KEY = originalFalKey;
+    }
+  });
+
   it("allows full 3-minute session when no usage recorded today", () => {
     const now = new Date("2026-11-30T05:00:00Z");
     const allowance = calculateQuotaAllowance([], now);
@@ -72,7 +85,6 @@ describe("Decart daily try-on quota & session caps", () => {
           durationSec: 180,
         },
         {
-          // Active unclosed session started 70 seconds ago -> 70s elapsed (total 610 >= 600)
           id: "s4-active",
           startedAt: new Date(now.getTime() - 70 * 1000),
           endedAt: null,
@@ -93,7 +105,7 @@ describe("Decart daily try-on quota & session caps", () => {
       [
         {
           id: "s-active",
-          startedAt: new Date(now.getTime() - 150 * 1000), // 2m30s elapsed
+          startedAt: new Date(now.getTime() - 150 * 1000),
           endedAt: null,
           durationSec: 0,
         },
@@ -124,10 +136,28 @@ describe("Decart daily try-on quota & session caps", () => {
   });
 
   it("computes WIB (UTC+7) midnight start of day accurately", () => {
-    // 2026-11-30 01:00 WIB = 2026-11-29 18:00 UTC -> WIB start of day is 2026-11-29 17:00 UTC
     const wibMorning = new Date("2026-11-29T18:00:00Z");
     expect(getWibStartOfDay(wibMorning).toISOString()).toBe(
       "2026-11-29T17:00:00.000Z"
+    );
+  });
+
+  it("throws FalBillingLockedError when fal.ai reports 403 exhausted balance", async () => {
+    process.env.FAL_KEY = "test_key:test_secret";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            detail: "User is locked. Reason: Exhausted balance.",
+          }),
+          { status: 403 }
+        )
+      )
+    );
+
+    await expect(mintFalRealtimeToken()).rejects.toBeInstanceOf(
+      FalBillingLockedError
     );
   });
 });

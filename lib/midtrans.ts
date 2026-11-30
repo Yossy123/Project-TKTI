@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import type { OrderStatus } from "@/db/schema";
 
+export function isMidtransEnabled(): boolean {
+  return process.env.MIDTRANS_ENABLED === "true";
+}
+
 export function isMidtransProduction(): boolean {
   return process.env.MIDTRANS_IS_PRODUCTION === "true";
 }

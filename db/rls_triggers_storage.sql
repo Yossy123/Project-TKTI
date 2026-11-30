@@ -125,9 +125,13 @@ BEGIN
     FROM information_schema.tables
     WHERE table_schema = 'storage' AND table_name = 'buckets'
   ) THEN
-    INSERT INTO storage.buckets (id, name, public)
-    VALUES ('products', 'products', true)
-    ON CONFLICT (id) DO UPDATE SET public = true;
+    BEGIN
+      INSERT INTO storage.buckets (id, name, public)
+      VALUES ('products', 'products', true)
+      ON CONFLICT (id) DO UPDATE SET public = true;
+    EXCEPTION
+      WHEN insufficient_privilege THEN NULL;
+    END;
   END IF;
 
   IF EXISTS (
@@ -135,12 +139,16 @@ BEGIN
     FROM information_schema.tables
     WHERE table_schema = 'storage' AND table_name = 'objects'
   ) THEN
-    DROP POLICY IF EXISTS "products_storage_public_read" ON storage.objects;
-    CREATE POLICY "products_storage_public_read"
-      ON storage.objects
-      FOR SELECT
-      TO anon, authenticated
-      USING (bucket_id = 'products');
+    BEGIN
+      DROP POLICY IF EXISTS "products_storage_public_read" ON storage.objects;
+      CREATE POLICY "products_storage_public_read"
+        ON storage.objects
+        FOR SELECT
+        TO anon, authenticated
+        USING (bucket_id = 'products');
+    EXCEPTION
+      WHEN insufficient_privilege THEN NULL;
+    END;
   END IF;
 END
 $$;

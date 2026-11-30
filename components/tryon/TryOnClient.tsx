@@ -31,7 +31,7 @@ import {
   SHEET_SNAP_EXPANDED,
 } from "./GarmentSheet";
 import { TryOnStage } from "./TryOnStage";
-import { useDecartTryOn } from "./useDecartTryOn";
+import { useMediaPipeTryOn } from "./useMediaPipeTryOn";
 
 const ONBOARDING_STORAGE_KEY = "cobain_tryon_onboarded_v1";
 
@@ -147,17 +147,17 @@ export function TryOnClient({
     clearSessionEndedReason,
     facingMode,
     localStream,
-    remoteStream,
+    videoRef,
+    overlayCanvasRef,
+    poseDetected,
     activeProduct,
     remainingSessionSec,
-    remainingDailySec,
     idleRemainingSec,
-    isWeakConnection,
     startTryOn,
     applyProduct,
     switchCamera,
     disconnectSession,
-  } = useDecartTryOn(initialProduct);
+  } = useMediaPipeTryOn(initialProduct);
 
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [draggingProduct, setDraggingProduct] = useState<Product | null>(null);
@@ -261,11 +261,12 @@ export function TryOnClient({
           errorMessage={errorMessage}
           facingMode={facingMode}
           localStream={localStream}
-          remoteStream={remoteStream}
+          videoRef={videoRef}
+          overlayCanvasRef={overlayCanvasRef}
+          poseDetected={poseDetected}
           activeProduct={activeProduct}
           remainingSessionSec={remainingSessionSec}
           idleRemainingSec={idleRemainingSec}
-          isWeakConnection={isWeakConnection}
           isDraggingGarment={Boolean(draggingProduct)}
           isSheetCollapsed={sheetSnap === SHEET_SNAP_COLLAPSED}
           onStart={() => void startTryOn()}
@@ -323,9 +324,9 @@ export function TryOnClient({
           <OnboardingIllustration />
 
           <ul className="space-y-1.5 text-xs text-slate-600">
-            <li>• Pastikan ruangan cukup terang agar detail baju terlihat jelas.</li>
-            <li>• Ketuk kartu baju (atau tahan & seret ke video) untuk langsung ganti baju.</li>
-            <li>• Maksimal 3 menit per sesi (kuota 10 menit per hari).</li>
+            <li>• Pastikan ruangan cukup terang agar posisi bahu & kepala terdeteksi akurat.</li>
+            <li>• Ketuk kartu baju (atau tahan & seret ke video) untuk langsung ganti baju secara real-time.</li>
+            <li>• Berjalan langsung di browser HP (Live AR gratis, video tidak pernah dikirim ke server).</li>
           </ul>
 
           <DialogFooter>
@@ -352,13 +353,8 @@ export function TryOnClient({
             </DialogTitle>
             <DialogDescription>
               {sessionEndedReason === "idle"
-                ? "Kamera dimatikan otomatis karena tidak ada pergantian baju selama 30 detik."
+                ? "Kamera dimatikan otomatis karena tidak ada pergantian baju selama 2 menit untuk menghemat baterai."
                 : "Batas waktu 3 menit untuk sesi ini sudah tercapai dan kamera telah dimatikan."}
-              {remainingDailySec !== null &&
-                ` Sisa kuota harianmu sekitar ${Math.max(
-                  0,
-                  Math.ceil(remainingDailySec / 60)
-                )} menit.`}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

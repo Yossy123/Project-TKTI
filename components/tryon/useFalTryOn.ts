@@ -2,11 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  createDecartClient,
-  models,
-  type ConnectionQualityReport,
-  type RealTimeClient,
-} from "@decartai/sdk";
+  createFalClient,
+  type ManagedRealtimeSession,
+} from "@fal-ai/client";
+import {
+  lucyRealtime,
+  type LucyRealtimeSession,
+} from "@fal-ai/client/realtime/lucy";
 import type { Product } from "@/db/schema";
 import { resolveProductImageUrl } from "@/lib/format";
 
@@ -24,11 +26,19 @@ export type TryOnErrorKind =
   | "permission_denied"
   | "unsupported"
   | "quota_exceeded"
+  | "billing_locked"
   | "connection_failed"
   | null;
 
 export type SessionEndedReason = "timeout" | "idle" | null;
 
+interface LucyVtonInput {
+  prompt?: string;
+  reference_image_url?: string | null;
+}
+
+const FAL_TRYON_ENDPOINT = "decart/lucy2-vton/realtime";
+const FAL_TOKEN_EXPIRATION_SEC = 120;
 const MAX_SESSION_FALLBACK_SEC = 180;
 const IDLE_TIMEOUT_SEC = 30;
 
@@ -39,11 +49,18 @@ class QuotaExceededError extends Error {
   }
 }
 
+class BillingLockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BillingLockedError";
+  }
+}
+
 /**
- * Loads a product garment image and normalizes it onto a clean #FFFFFF white
- * canvas (>= 512px, <= 1024px) exported as JPEG File for Decart lucy-vton-latest.
+ * Loads a product garment image onto a clean #FFFFFF white canvas (>= 512px, <= 768px)
+ * and encodes it as a compact JPEG data URI for fal.ai Lucy 2.1 VTON Realtime.
  */
-async function urlToGarmentFile(url: string, slug: string): Promise<File> {
+async function urlToGarmentDataUri(url: string, slug: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = "anonymous";
@@ -61,8 +78,8 @@ async function urlToGarmentFile(url: string, slug: string): Promise<File> {
         targetH = Math.round(targetH * scale);
       }
       const maxDim = Math.max(targetW, targetH);
-      if (maxDim > 1024) {
-        const scale = 1024 / maxDim;
+      if (maxDim > 768) {
+        const scale = 768 / maxDim;
         targetW = Math.round(targetW * scale);
         targetH = Math.round(targetH * scale);
       }
@@ -80,26 +97,21 @@ async function urlToGarmentFile(url: string, slug: string): Promise<File> {
       ctx.fillRect(0, 0, targetW, targetH);
       ctx.drawImage(img, 0, 0, targetW, targetH);
 
-      canvas.toBlob(
-        (blob) => {
-          if (!blob) {
-            reject(new Error("Gagal memproses gambar baju"));
-            return;
-          }
-          resolve(new File([blob], `${slug}.jpg`, { type: "image/jpeg" }));
-        },
-        "image/jpeg",
-        0.9
-      );
+      try {
+        resolve(canvas.toDataURL("image/jpeg", 0.85));
+      } catch {
+        reject(new Error(`Gagal memproses gambar baju (${slug})`));
+      }
     };
 
-    img.onerror = () =>
-      reject(new Error(`Gagal memuat foto baju (${slug})`));
+    img.onerror = () => reject(new Error(`Gagal memuat foto baju (${slug})`));
     img.src = url;
   });
 }
 
-export function useDecartTryOn(initialProduct: Product | null) {
+type ActiveFalSession = ManagedRealtimeSession<LucyRealtimeSession<LucyVtonInput>>;
+
+export function useFalTryOn(initialProduct: Product | null) {
   const [phase, setPhase] = useState<TryOnPhase>("idle");
   const [errorKind, setErrorKind] = useState<TryOnErrorKind>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -120,15 +132,14 @@ export function useDecartTryOn(initialProduct: Product | null) {
   );
   const [idleRemainingSec, setIdleRemainingSec] =
     useState<number>(IDLE_TIMEOUT_SEC);
-  const [qualityReport, setQualityReport] =
-    useState<ConnectionQualityReport | null>(null);
+  const [isWeakConnection, setIsWeakConnection] = useState<boolean>(false);
 
-  const rtClientRef = useRef<RealTimeClient | null>(null);
+  const sessionHandleRef = useRef<ActiveFalSession | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const facingModeRef = useRef<FacingMode>("user");
   const sessionIdRef = useRef<string | null>(null);
   const productsTriedRef = useRef<Set<string>>(new Set());
-  const garmentCacheRef = useRef<Map<string, File>>(new Map());
+  const garmentCacheRef = useRef<Map<string, string>>(new Map());
   const activeProductRef = useRef<Product | null>(initialProduct);
   const applySeqRef = useRef(0);
   const runIdRef = useRef(0);
@@ -176,18 +187,15 @@ export function useDecartTryOn(initialProduct: Product | null) {
       runIdRef.current += 1;
       applySeqRef.current += 1;
 
-      if (rtClientRef.current) {
-        try {
-          rtClientRef.current.disconnect();
-        } catch {
-          // Ignore already disconnected errors
-        }
-        rtClientRef.current = null;
+      if (sessionHandleRef.current) {
+        const handle = sessionHandleRef.current;
+        sessionHandleRef.current = null;
+        void handle.close().catch(() => {});
       }
 
       stopCameraTracks();
       setRemoteStream(null);
-      setQualityReport(null);
+      setIsWeakConnection(false);
       reportSessionEnd(Boolean(options?.useBeacon));
 
       if (options?.reason) {
@@ -198,15 +206,18 @@ export function useDecartTryOn(initialProduct: Product | null) {
     [stopCameraTracks, reportSessionEnd]
   );
 
-  const getGarmentFile = useCallback(async (product: Product): Promise<File> => {
-    const cached = garmentCacheRef.current.get(product.slug);
-    if (cached) return cached;
+  const getGarmentDataUri = useCallback(
+    async (product: Product): Promise<string> => {
+      const cached = garmentCacheRef.current.get(product.slug);
+      if (cached) return cached;
 
-    const resolvedUrl = resolveProductImageUrl(product.tryOnImage);
-    const file = await urlToGarmentFile(resolvedUrl, product.slug);
-    garmentCacheRef.current.set(product.slug, file);
-    return file;
-  }, []);
+      const resolvedUrl = resolveProductImageUrl(product.tryOnImage);
+      const dataUri = await urlToGarmentDataUri(resolvedUrl, product.slug);
+      garmentCacheRef.current.set(product.slug, dataUri);
+      return dataUri;
+    },
+    []
+  );
 
   const applyProduct = useCallback(
     async (product: Product) => {
@@ -218,34 +229,35 @@ export function useDecartTryOn(initialProduct: Product | null) {
       idleEndsAtMsRef.current = Date.now() + IDLE_TIMEOUT_SEC * 1000;
       setIdleRemainingSec(IDLE_TIMEOUT_SEC);
 
-      const rtClient = rtClientRef.current;
-      if (!rtClient) return;
+      const handle = sessionHandleRef.current;
+      if (!handle) return;
 
       const seq = ++applySeqRef.current;
       setPhase("changing_garment");
 
       try {
-        const garmentFile = await getGarmentFile(product);
-        if (seq !== applySeqRef.current || !rtClientRef.current) return;
+        const garmentDataUri = await getGarmentDataUri(product);
+        if (seq !== applySeqRef.current || !sessionHandleRef.current) return;
 
-        // Always send BOTH prompt and image together since set() replaces full state
-        await rtClientRef.current.set({
+        // Swap garment live over the existing WebSocket + WebRTC session without reconnecting
+        sessionHandleRef.current.send({
           prompt: product.tryOnPrompt,
-          image: garmentFile,
-          enhance: false,
+          reference_image_url: garmentDataUri,
         });
 
-        if (seq === applySeqRef.current && rtClientRef.current) {
-          setPhase("ready");
-        }
+        window.setTimeout(() => {
+          if (seq === applySeqRef.current && sessionHandleRef.current) {
+            setPhase("ready");
+          }
+        }, 650);
       } catch (err) {
-        console.error("[useDecartTryOn] Gagal ganti baju:", err);
-        if (seq === applySeqRef.current && rtClientRef.current) {
+        console.error("[useFalTryOn] Gagal ganti baju:", err);
+        if (seq === applySeqRef.current && sessionHandleRef.current) {
           setPhase("ready");
         }
       }
     },
-    [getGarmentFile]
+    [getGarmentDataUri]
   );
 
   const openCamera = useCallback(
@@ -321,11 +333,40 @@ export function useDecartTryOn(initialProduct: Product | null) {
       setPhase("connecting");
       setErrorKind(null);
       setErrorMessage(null);
+      setIsWeakConnection(false);
 
       try {
-        const client = createDecartClient({
-          apiKeyProvider: async () => {
-            const res = await fetch("/api/decart-token", {
+        // Prepare initial garment payload before opening fal WebSocket
+        let initialInput: LucyVtonInput = {
+          prompt: "Keep the person looking natural as is",
+        };
+        if (activeProductRef.current) {
+          const initialGarmentUri = await getGarmentDataUri(
+            activeProductRef.current
+          );
+          if (runId !== runIdRef.current) {
+            stream.getTracks().forEach((track) => track.stop());
+            return;
+          }
+          productsTriedRef.current.add(activeProductRef.current.slug);
+          initialInput = {
+            prompt: activeProductRef.current.tryOnPrompt,
+            reference_image_url: initialGarmentUri,
+          };
+        }
+
+        const falClient = createFalClient();
+        const lucy = lucyRealtime<LucyVtonInput>({
+          endpoints: [FAL_TRYON_ENDPOINT],
+        });
+
+        const handle = falClient.realtime.open(lucy, {
+          endpointId: FAL_TRYON_ENDPOINT,
+          localStream: stream,
+          input: initialInput,
+          tokenExpirationSeconds: FAL_TOKEN_EXPIRATION_SEC,
+          tokenProvider: async () => {
+            const res = await fetch("/api/fal-token", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(
@@ -342,7 +383,13 @@ export function useDecartTryOn(initialProduct: Product | null) {
                   "Kuota try-on harian (10 menit/hari) kamu sudah habis."
               );
             }
-            if (!res.ok || !data.apiKey) {
+            if (res.status === 402) {
+              throw new BillingLockedError(
+                data.error ??
+                  "Saldo akun fal.ai habis. Silakan top up di fal.ai/dashboard/billing."
+              );
+            }
+            if (!res.ok || !data.token) {
               throw new Error(
                 data.error ?? "Gagal mendapatkan token sesi try-on."
               );
@@ -360,54 +407,57 @@ export function useDecartTryOn(initialProduct: Product | null) {
               setRemainingDailySec(data.remainingDailySec);
             }
 
-            return data.apiKey as string;
+            return data.token as string;
           },
-        });
-
-        const model = models.realtime("lucy-vton-latest");
-        const rtClient = await client.realtime.connect(stream, {
-          model,
-          mirror: "auto",
-          onRemoteStream: (editedStream) => {
+          onMedia: (editedStream) => {
             if (runId === runIdRef.current) {
               setRemoteStream(editedStream);
             }
           },
-          onConnectionQuality: (report) => {
-            if (runId === runIdRef.current) {
-              setQualityReport(report);
+          onDiagnostic: (event) => {
+            if (runId !== runIdRef.current) return;
+            if (event.kind === "progress" && event.phase === "connection-state") {
+              const state = event.detail?.state;
+              if (state === "disconnected") {
+                setIsWeakConnection(true);
+              } else if (state === "connected") {
+                setIsWeakConnection(false);
+              }
+            }
+          },
+          onError: (sdkErr) => {
+            if (runId !== runIdRef.current) return;
+            if (
+              sdkErr instanceof QuotaExceededError ||
+              sdkErr instanceof BillingLockedError
+            ) {
+              return;
+            }
+            console.error("[fal.ai realtime error]:", sdkErr);
+            if (phaseRef.current === "ready" || phaseRef.current === "changing_garment") {
+              setErrorKind("connection_failed");
+              setErrorMessage(
+                "Koneksi live terputus. Coba sambungkan lagi ya."
+              );
+              disconnectSession({ useBeacon: false });
+              setPhase("error");
             }
           },
         });
 
-        // User left, hid tab, or switched camera while connect() was in flight
+        // Store handle synchronously so disconnectSession() can cancel negotiation if user leaves early
+        sessionHandleRef.current = handle;
+
+        await handle.ready;
+
         if (runId !== runIdRef.current) {
-          try {
-            rtClient.disconnect();
-          } catch {
-            // Ignore
-          }
+          void handle.close().catch(() => {});
           stream.getTracks().forEach((track) => track.stop());
           stopCameraTracks();
           reportSessionEnd(true);
           return;
         }
 
-        rtClient.on("error", (sdkErr) => {
-          if (runId !== runIdRef.current) return;
-          console.error("[Decart SDK error]:", sdkErr);
-          setErrorKind("connection_failed");
-          setErrorMessage("Koneksi live terputus. Coba sambungkan lagi ya.");
-          disconnectSession({ useBeacon: false });
-          setPhase("error");
-        });
-
-        rtClient.on("sessionEnded", () => {
-          if (runId !== runIdRef.current) return;
-          disconnectSession({ useBeacon: false, reason: "timeout" });
-        });
-
-        rtClientRef.current = rtClient;
         if (sessionEndsAtMsRef.current <= Date.now()) {
           sessionEndsAtMsRef.current =
             Date.now() + MAX_SESSION_FALLBACK_SEC * 1000;
@@ -415,31 +465,35 @@ export function useDecartTryOn(initialProduct: Product | null) {
         idleEndsAtMsRef.current = Date.now() + IDLE_TIMEOUT_SEC * 1000;
         setIdleRemainingSec(IDLE_TIMEOUT_SEC);
         setPhase("ready");
-
-        if (activeProductRef.current) {
-          await applyProduct(activeProductRef.current);
-        }
       } catch (err) {
         if (runId !== runIdRef.current) {
           stream.getTracks().forEach((track) => track.stop());
           return;
         }
+        if (sessionHandleRef.current) {
+          const handle = sessionHandleRef.current;
+          sessionHandleRef.current = null;
+          void handle.close().catch(() => {});
+        }
         stopCameraTracks();
         if (err instanceof QuotaExceededError) {
           setErrorKind("quota_exceeded");
+          setErrorMessage(err.message);
+        } else if (err instanceof BillingLockedError) {
+          setErrorKind("billing_locked");
           setErrorMessage(err.message);
         } else {
           setErrorKind("connection_failed");
           setErrorMessage(
             err instanceof Error
               ? err.message
-              : "Koneksi ke server try-on gagal. Coba lagi ya."
+              : "Koneksi ke server fal.ai gagal. Coba lagi ya."
           );
         }
         setPhase("error");
       }
     },
-    [applyProduct, disconnectSession, reportSessionEnd, stopCameraTracks]
+    [disconnectSession, getGarmentDataUri, reportSessionEnd, stopCameraTracks]
   );
 
   const startTryOn = useCallback(async () => {
@@ -461,13 +515,10 @@ export function useDecartTryOn(initialProduct: Product | null) {
     const nextMode: FacingMode =
       facingModeRef.current === "user" ? "environment" : "user";
 
-    if (rtClientRef.current) {
-      try {
-        rtClientRef.current.disconnect();
-      } catch {
-        // Ignore
-      }
-      rtClientRef.current = null;
+    if (sessionHandleRef.current) {
+      const prev = sessionHandleRef.current;
+      sessionHandleRef.current = null;
+      await prev.close().catch(() => {});
     }
 
     setRemoteStream(null);
@@ -479,7 +530,6 @@ export function useDecartTryOn(initialProduct: Product | null) {
     }
     if (!stream || runId !== runIdRef.current) return;
 
-    // Reconnect preserving active sessionId so mirror: "auto" adapts to new facingMode
     await connectWithStream(stream, true, runId);
   }, [openCamera, connectWithStream]);
 
@@ -525,14 +575,14 @@ export function useDecartTryOn(initialProduct: Product | null) {
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
-        if (rtClientRef.current || localStreamRef.current) {
+        if (sessionHandleRef.current || localStreamRef.current) {
           disconnectSession({ useBeacon: true });
         }
       }
     };
 
     const handlePageHide = () => {
-      if (rtClientRef.current || localStreamRef.current) {
+      if (sessionHandleRef.current || localStreamRef.current) {
         disconnectSession({ useBeacon: true });
       }
     };
@@ -546,13 +596,6 @@ export function useDecartTryOn(initialProduct: Product | null) {
       disconnectSession({ useBeacon: true });
     };
   }, [disconnectSession]);
-
-  const isWeakConnection = Boolean(
-    qualityReport &&
-      !qualityReport.warmingUp &&
-      (qualityReport.quality === "poor" ||
-        qualityReport.quality === "critical")
-  );
 
   return {
     phase,

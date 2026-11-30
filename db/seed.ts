@@ -1,4 +1,4 @@
-import "dotenv/config";
+import dotenv from "dotenv";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createClient } from "@supabase/supabase-js";
@@ -6,6 +6,8 @@ import { sql } from "drizzle-orm";
 import { getDb } from "./index";
 import { products } from "./schema";
 import { SEED_PRODUCTS } from "./seed-data";
+
+dotenv.config({ path: [".env.local", ".env"] });
 
 const BUCKET_NAME = "products";
 

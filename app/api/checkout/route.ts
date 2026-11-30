@@ -3,7 +3,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { NextResponse, type NextRequest } from "next/server";
 import { getDb, hasDatabaseUrl } from "@/db";
 import { orderItems, orders, products, profiles } from "@/db/schema";
-import { createSnapTransaction } from "@/lib/midtrans";
+import { createSnapTransaction, isMidtransEnabled } from "@/lib/midtrans";
 import { SHIPPING_COST_FLAT } from "@/lib/format";
 import {
   createServerSupabaseClient,
@@ -163,43 +163,47 @@ export async function POST(request: NextRequest) {
         },
       });
 
-    // Create Midtrans Snap transaction with itemized total matching gross_amount
-    let snap: Awaited<ReturnType<typeof createSnapTransaction>>;
-    try {
-      snap = await createSnapTransaction({
-        orderId,
-        midtransOrderId,
-        grossAmount: total,
-        items: [
-          ...verifiedItems.map((vi) => ({
-            id: vi.productId,
-            name: `${vi.nameSnapshot} (${vi.size})`,
-            price: vi.priceSnapshot,
-            quantity: vi.qty,
-          })),
-          {
-            id: "SHIPPING",
-            name: "Ongkos Kirim (Flat)",
-            price: shippingCost,
-            quantity: 1,
+    const midtransEnabled = isMidtransEnabled();
+    let snap: Awaited<ReturnType<typeof createSnapTransaction>> | null = null;
+
+    if (midtransEnabled) {
+      // Create Midtrans Snap transaction with itemized total matching gross_amount
+      try {
+        snap = await createSnapTransaction({
+          orderId,
+          midtransOrderId,
+          grossAmount: total,
+          items: [
+            ...verifiedItems.map((vi) => ({
+              id: vi.productId,
+              name: `${vi.nameSnapshot} (${vi.size})`,
+              price: vi.priceSnapshot,
+              quantity: vi.qty,
+            })),
+            {
+              id: "SHIPPING",
+              name: "Ongkos Kirim (Flat)",
+              price: shippingCost,
+              quantity: 1,
+            },
+          ],
+          customer: {
+            firstName: recipientName,
+            email: user.email,
+            phone,
+            address,
+            city,
+            postalCode,
           },
-        ],
-        customer: {
-          firstName: recipientName,
-          email: user.email,
-          phone,
-          address,
-          city,
-          postalCode,
-        },
-        finishUrl,
-      });
-    } catch (snapErr) {
-      console.error("[api/checkout] Midtrans Snap error:", snapErr);
-      return NextResponse.json(
-        { error: "Layanan pembayaran sedang gangguan. Coba lagi sebentar." },
-        { status: 502 }
-      );
+          finishUrl,
+        });
+      } catch (snapErr) {
+        console.error("[api/checkout] Midtrans Snap error:", snapErr);
+        return NextResponse.json(
+          { error: "Layanan pembayaran sedang gangguan. Coba lagi sebentar." },
+          { status: 502 }
+        );
+      }
     }
 
     // Save order + order_items atomically
@@ -207,7 +211,7 @@ export async function POST(request: NextRequest) {
       await tx.insert(orders).values({
         id: orderId,
         userId: user.id,
-        status: "pending",
+        status: midtransEnabled ? "pending" : "paid",
         subtotal,
         shippingCost,
         total,
@@ -217,7 +221,8 @@ export async function POST(request: NextRequest) {
         city,
         postalCode,
         midtransOrderId,
-        snapToken: snap.token,
+        snapToken: snap?.token ?? null,
+        paidAt: midtransEnabled ? null : new Date(),
       });
 
       await tx.insert(orderItems).values(
@@ -235,8 +240,9 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       orderId,
-      snapToken: snap.token,
-      redirectUrl: snap.redirectUrl,
+      snapToken: snap?.token ?? null,
+      redirectUrl: snap?.redirectUrl ?? null,
+      paymentDisabled: !midtransEnabled,
     });
   } catch (err) {
     console.error("[api/checkout] Error:", err);
